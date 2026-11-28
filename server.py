@@ -28,7 +28,18 @@ def connect():
 def sql(statement):
     return statement.replace('?', '%s') if DATABASE_URL else statement
 
+from threading import Lock
+_db_ready=False
+_db_lock=Lock()
 def setup_db():
+    global _db_ready
+    if _db_ready:return
+    with _db_lock:
+        if _db_ready:return
+        _setup_db()
+        _db_ready=True
+
+def _setup_db():
     with connect() as con:
         con.execute('''CREATE TABLE IF NOT EXISTS posts (id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL, category TEXT NOT NULL, place TEXT NOT NULL, region TEXT NOT NULL, detail TEXT NOT NULL, event_date TEXT, lat REAL, lng REAL, created_at TEXT NOT NULL, secret_salt TEXT NOT NULL, secret_hash TEXT NOT NULL)''')
         # Add optional image column to existing SQLite/Neon databases without losing posts.
@@ -39,6 +50,13 @@ def setup_db():
             cols=[row[1] for row in con.execute('PRAGMA table_info(posts)').fetchall()]
             if 'photo' not in cols:con.execute('ALTER TABLE posts ADD COLUMN photo TEXT')
             if 'concert_id' not in cols:con.execute('ALTER TABLE posts ADD COLUMN concert_id TEXT')
+        if DATABASE_URL:
+            con.execute('ALTER TABLE posts ADD COLUMN IF NOT EXISTS owner TEXT')
+            con.execute('ALTER TABLE posts ADD COLUMN IF NOT EXISTS completed INTEGER DEFAULT 0')
+        else:
+            if 'owner' not in cols:con.execute('ALTER TABLE posts ADD COLUMN owner TEXT')
+            if 'completed' not in cols:con.execute('ALTER TABLE posts ADD COLUMN completed INTEGER DEFAULT 0')
+        con.execute('CREATE TABLE IF NOT EXISTS reports (id TEXT PRIMARY KEY, post_id TEXT NOT NULL, reporter TEXT NOT NULL, reason TEXT NOT NULL, status TEXT NOT NULL, UNIQUE(post_id,reporter))')
         con.execute('CREATE TABLE IF NOT EXISTS users (username TEXT PRIMARY KEY, password_hash TEXT NOT NULL)')
         con.execute('''CREATE TABLE IF NOT EXISTS concerts (id TEXT PRIMARY KEY, title TEXT NOT NULL, venue TEXT NOT NULL, date TEXT NOT NULL, end_date TEXT NOT NULL, time TEXT, description TEXT, created_at TEXT NOT NULL, secret_salt TEXT NOT NULL, secret_hash TEXT NOT NULL)''')
         con.execute(sql('DELETE FROM posts WHERE category=?'), ('미아',))
@@ -97,8 +115,8 @@ def list_posts():
     with connect() as con:
         prune_posts(con)
         con.commit()
-        rows=con.execute('SELECT id,kind,title,category,place,region,detail,event_date,lat,lng,created_at,photo,concert_id FROM posts ORDER BY created_at DESC, id DESC LIMIT 500').fetchall()
-    return jsonify([public_post(r) for r in rows])
+        rows=con.execute('SELECT id,kind,title,category,place,region,detail,event_date,lat,lng,created_at,photo,concert_id,owner,completed FROM posts ORDER BY created_at DESC, id DESC LIMIT 500').fetchall()
+    return jsonify([dict(public_post(r), mine=bool(session.get("user") and r[13]==session.get("user")), completed=bool(r[14])) for r in rows])
 
 @app.route('/api/posts',methods=['POST'])
 @db_route
@@ -109,9 +127,8 @@ def add_post():
     category=str(d.get('category',''))
     if category not in CATEGORIES:return jsonify(error='올바른 카테고리를 선택하세요.'),400
     fields={k:str(d.get(k,'')).strip() for k in ['title','place','region','detail','event_date','password']}
-    if not fields['title'] or not fields['place'] or not fields['region'] or not fields['password']:return jsonify(error='제목, 장소, 지역, 삭제 비밀번호는 필수입니다.'),400
+    if not fields['title'] or not fields['place'] or not fields['region']:return jsonify(error='제목, 장소, 지역은 필수입니다.'),400
     if any(len(fields[k])>maxlen for k,maxlen in [('title',100),('place',120),('region',80),('detail',1000),('password',100)]):return jsonify(error='입력 길이를 줄여주세요.'),400
-    if len(fields['password'])<6:return jsonify(error='삭제 비밀번호는 6자 이상이어야 합니다.'),400
     try:
         date=fields['event_date']
         if date:datetime.strptime(date,'%Y-%m-%d')
@@ -126,11 +143,11 @@ def add_post():
     concert_id=str(d.get('concert_id','')).strip()[:100]
     if concert_id and not valid_concert_id(concert_id):return jsonify(error='선택한 공연을 찾을 수 없습니다.'),400
     salt=secrets.token_hex(16)
-    hashed=hashlib.pbkdf2_hmac('sha256',fields['password'].encode(),bytes.fromhex(salt),210000).hex()
+    hashed=secrets.token_hex(32)
     uid=secrets.token_hex(12)
-    values=(uid,kind,fields['title'],category,fields['place'],fields['region'],fields['detail'],date,lat,lng,datetime.now(timezone.utc).isoformat(),salt,hashed,photo,concert_id)
+    values=(uid,kind,fields['title'],category,fields['place'],fields['region'],fields['detail'],date,lat,lng,datetime.now(timezone.utc).isoformat(),salt,hashed,photo,concert_id,session["user"])
     with connect() as con:
-        con.execute(sql('INSERT INTO posts (id,kind,title,category,place,region,detail,event_date,lat,lng,created_at,secret_salt,secret_hash,photo,concert_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'),values)
+        con.execute(sql('INSERT INTO posts (id,kind,title,category,place,region,detail,event_date,lat,lng,created_at,secret_salt,secret_hash,photo,concert_id,owner) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'),values)
         prune_posts(con)
         con.commit()
     return jsonify(id=uid),201
@@ -141,10 +158,9 @@ def edit_post(uid):
     d=request.get_json(silent=True) or {}
     password=str(d.get('password',''))
     with connect() as con:
-        row=con.execute(sql('SELECT secret_salt,secret_hash FROM posts WHERE id=?'),(uid,)).fetchone()
+        row=con.execute(sql('SELECT owner FROM posts WHERE id=?'),(uid,)).fetchone()
         if not row:return jsonify(error='게시글이 없습니다.'),404
-        candidate=hashlib.pbkdf2_hmac('sha256',password.encode(),bytes.fromhex(row[0]),210000).hex()
-        if not hmac.compare_digest(candidate,row[1]):return jsonify(error='비밀번호가 다릅니다.'),403
+        if not session.get('admin') and (not row[0] or row[0]!=session.get('user')):return jsonify(error='본인 게시물만 관리할 수 있습니다.'),403
         kind=str(d.get('kind','')).strip()
         category=str(d.get('category','')).strip()
         if kind not in ('분실','습득') or category not in CATEGORIES:
@@ -174,10 +190,9 @@ def delete_post(uid):
     d=request.get_json(silent=True) or {}
     password=str(d.get('password',''))
     with connect() as con:
-        row=con.execute(sql('SELECT secret_salt,secret_hash FROM posts WHERE id=?'),(uid,)).fetchone()
+        row=con.execute(sql('SELECT owner FROM posts WHERE id=?'),(uid,)).fetchone()
         if not row:return jsonify(error='게시글이 없습니다.'),404
-        candidate=hashlib.pbkdf2_hmac('sha256',password.encode(),bytes.fromhex(row[0]),210000).hex()
-        if not hmac.compare_digest(candidate,row[1]):return jsonify(error='삭제 비밀번호가 다릅니다.'),403
+        if not session.get('admin') and (not row[0] or row[0]!=session.get('user')):return jsonify(error='본인 게시물만 관리할 수 있습니다.'),403
         con.execute(sql('DELETE FROM posts WHERE id=?'),(uid,))
         con.commit()
     return jsonify(ok=True)
@@ -357,8 +372,28 @@ def account():
         elif action=='login':
             is_admin=user==admin_name and bool(admin_hash) and check_password_hash(admin_hash,pw)
             if not is_admin and (not row or not check_password_hash(row[0],pw)):return jsonify(error='로그인 실패'),401
-            session.clear();session.update(user=user,admin=bool(is_admin));return jsonify(ok=True)
+            session.clear();session.update(user=user,admin=bool(is_admin));return jsonify(ok=True,user=user,admin=bool(is_admin))
         else:return jsonify(error='잘못된 요청'),400
+    return jsonify(ok=True)
+@app.route('/api/posts/<uid>/status',methods=['POST'])
+@db_route
+def post_status(uid):
+    with connect() as con:
+        row=con.execute(sql('SELECT owner FROM posts WHERE id=?'),(uid,)).fetchone()
+        if not row:return jsonify(error='게시물이 없습니다.'),404
+        if not session.get('admin') and row[0]!=session.get('user'):return jsonify(error='권한 없음'),403
+        con.execute(sql('UPDATE posts SET completed=? WHERE id=?'),(int(bool((request.get_json(silent=True) or {}).get('completed'))),uid));con.commit()
+    return jsonify(ok=True)
+@app.route('/api/posts/<uid>/report',methods=['POST'])
+@db_route
+def report_post(uid):
+    reason=str((request.get_json(silent=True) or {}).get('reason','')).strip()
+    if reason not in ['허위 정보','개인정보 노출','광고 및 도배','부적절한 내용','사기 의심','기타']:return jsonify(error='신고 사유를 선택하세요.'),400
+    with connect() as con:
+        row=con.execute(sql('SELECT owner FROM posts WHERE id=?'),(uid,)).fetchone()
+        if not row:return jsonify(error='게시물이 없습니다.'),404
+        if row[0]==session.get('user'):return jsonify(error='본인 게시물은 신고할 수 없습니다.'),400
+        con.execute(sql('INSERT INTO reports VALUES (?,?,?,?,?) ON CONFLICT(post_id,reporter) DO NOTHING'),(secrets.token_hex(12),uid,session['user'],reason,'대기'));con.commit()
     return jsonify(ok=True)
 @app.route('/api/admin',methods=['GET','POST'])
 @db_route
@@ -366,8 +401,11 @@ def admin():
     if not session.get('admin'):return jsonify(error='관리자 권한 필요'),403
     with connect() as con:
         if request.method=='POST':
-            d=request.get_json(silent=True) or {}; table={'post':'posts','concert':'concerts','user':'users'}.get(d.get('kind'))
+            d=request.get_json(silent=True) or {};
+            if d.get('kind')=='report':
+                con.execute(sql('UPDATE reports SET status=? WHERE id=?'),('처리 완료',str(d.get('id',''))));con.commit();return jsonify(ok=True)
+            table={'post':'posts','concert':'concerts','user':'users'}.get(d.get('kind'))
             if not table:return jsonify(error='잘못된 요청'),400
             col='username' if table=='users' else 'id';con.execute(sql(f'DELETE FROM {table} WHERE {col}=?'),(str(d.get('id','')),));con.commit()
-        return jsonify(posts=con.execute('SELECT id,title FROM posts').fetchall(),concerts=con.execute('SELECT id,title FROM concerts').fetchall(),users=con.execute('SELECT username,username FROM users').fetchall())
+        return jsonify(reports=[dict(zip(('id','title','reason','status','post_id'),r)) for r in con.execute("SELECT reports.id,COALESCE(posts.title,'삭제된 게시물'),reason,status,post_id FROM reports LEFT JOIN posts ON posts.id=reports.post_id").fetchall()],posts=[dict(zip(('id','title','kind','category','place','region','detail','event_date','created_at'),r)) for r in con.execute('SELECT id,title,kind,category,place,region,detail,event_date,created_at FROM posts ORDER BY created_at DESC').fetchall()],concerts=[dict(zip(('id','title','venue','date'),r)) for r in con.execute('SELECT id,title,venue,date FROM concerts ORDER BY date DESC').fetchall()],users=[{'id':r[0],'title':r[0]} for r in con.execute('SELECT username FROM users ORDER BY username').fetchall()])
 if __name__=='__main__': app.run(host='127.0.0.1',port=5000,debug=False)
